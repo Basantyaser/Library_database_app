@@ -43,7 +43,7 @@ class BooksPage(ctk.CTkFrame):
         self.search_entry = ctk.CTkEntry(top_bar, width=250, placeholder_text="Search books...")
         theme.entry_default(self.search_entry)
         self.search_entry.pack(side="left")
-        self.search_entry.bind("<Return>", lambda event: self.search())   # Enter = Search button
+        self.search_entry.bind("<Return>", self.search)
 
         search_btn = ctk.CTkButton(top_bar, text="Search", width=90, command=self.search)
         theme.button_secondary(search_btn)
@@ -104,13 +104,12 @@ class BooksPage(ctk.CTkFrame):
         for i in range(5):
             row.grid_columnconfigure(i, weight=1, uniform="col")
 
-        info = {"frame": row, "book": book, "labels": {}}
+        info = {"frame": row, "book": book}
 
         for c, key in enumerate(self.KEYS):
             label = ctk.CTkLabel(row, text=book[key], anchor="w")
             theme.label_small(label)
             label.grid(row=0, column=c, sticky="w", padx=5, pady=6)
-            info["labels"][key] = label
 
         actions = ctk.CTkFrame(row, fg_color="transparent")
         actions.grid(row=0, column=4, sticky="w")
@@ -176,7 +175,7 @@ class BooksPage(ctk.CTkFrame):
         #now reads the database instead of the json
         return self.db.get_all_books(self.search_text)
 
-    def search(self):
+    def search(self, *_):
         self.search_text = self.search_entry.get().strip()
         self.all_books = self.get_books()
         self.go_to_page(1)
@@ -300,23 +299,117 @@ class BookForm(ctk.CTkToplevel):
 
 
 class DataBase:
-    def __init__(self, database, filename="bookrecords.json"):
-        # 1. Connect to the database
-        self.conn = sqlite3.connect(database)
-        self.cursor = self.conn.cursor()
+    def __init__(self, database=DB_FILE, filename=JSON_FILE, backend=None):
+        self.backend = (backend or os.getenv("LIBRARY_DB_BACKEND", "sqlite")).strip().lower()
+        if self.backend == "sqlite":
+            self.conn = sqlite3.connect(database)
+        elif self.backend == "sqlserver":
+            try:
+                import pyodbc
+            except ImportError as error:
+                raise RuntimeError(
+                    "SQL Server support requires pyodbc. Install dependencies with "
+                    "'pip install -r requirements.txt'."
+                ) from error
 
-        # 2. Create the books table
+            driver = os.getenv("LIBRARY_SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server")
+            if driver not in pyodbc.drivers():
+                raise RuntimeError(
+                    f"ODBC driver {driver!r} is not installed. Install Microsoft ODBC "
+                    "Driver 18 for SQL Server or set LIBRARY_SQLSERVER_DRIVER to an "
+                    "installed compatible driver."
+                )
+            server = os.getenv("LIBRARY_SQLSERVER_SERVER", "localhost")
+            sql_database = os.getenv("LIBRARY_SQLSERVER_DATABASE", "Sql_server")
+            trust_certificate = os.getenv("LIBRARY_SQLSERVER_TRUST_CERTIFICATE", "no").lower()
+            connection_options = (
+                f"DRIVER={{{driver}}};"
+                f"SERVER={{{server}}};"
+                "Trusted_Connection=yes;"
+                "Encrypt=yes;"
+                f"TrustServerCertificate={'yes' if trust_certificate in ('1', 'true', 'yes') else 'no'};"
+            )
+            master_connection = pyodbc.connect(
+                f"{connection_options}DATABASE={{master}};",
+                autocommit=True,
+            )
+            try:
+                exists = master_connection.cursor().execute(
+                    "SELECT DB_ID(?)",
+                    (sql_database,),
+                ).fetchone()[0]
+                if exists is None:
+                    quoted_database = f"[{sql_database.replace(']', ']]')}]"
+                    master_connection.cursor().execute(
+                        f"CREATE DATABASE {quoted_database}"
+                    )
+            finally:
+                master_connection.close()
+            self.conn = pyodbc.connect(
+                f"{connection_options}DATABASE={{{sql_database}}};",
+                autocommit=False,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported database backend {self.backend!r}; use 'sqlite' or 'sqlserver'."
+            )
+
+        self.cursor = self.conn.cursor()
+        self.filename = filename
+        self.books_table = "dbo.books" if self.backend == "sqlserver" else "books"
+        self.settings_table = "dbo.app_settings" if self.backend == "sqlserver" else "app_settings"
+
         self.create_books_table()
 
-        # 3. Create the settings table (stores import status)
         self.create_settings_table()
 
-        # 4. Ensure the import flag exists
         self.initialize_import_flag()
 
     def create_books_table(self):
-        # Create your books table with a unique ISBN or book ID
-        # Create the books table
+        if self.backend == "sqlserver":
+            self.cursor.execute(
+                """
+                SELECT COLUMN_NAME
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'books'
+                """
+            )
+            columns = {row[0].casefold() for row in self.cursor.fetchall()}
+            if not columns:
+                self._create_books_table()
+            elif not {"id", "title", "category", "authorname"}.issubset(columns):
+                raise RuntimeError(
+                    "The existing SQL Server dbo.books table has an incompatible schema. "
+                    "Use a new empty database or remove the old dbo.books table."
+                )
+            self.conn.commit()
+            return
+
+        self.cursor.execute("PRAGMA table_info(books)")
+        columns = {row[1].casefold() for row in self.cursor.fetchall()}
+        if columns and not {"id", "title", "category", "authorname"}.issubset(columns):
+            raise RuntimeError(
+                "The existing SQLite books table has an incompatible schema. "
+                "Delete library.db and restart the app to create a fresh database."
+            )
+
+        self._create_books_table()
+        self.conn.commit()
+
+    def _create_books_table(self):
+        if self.backend == "sqlserver":
+            self.cursor.execute(
+                """
+                CREATE TABLE dbo.books (
+                    id NVARCHAR(255) NOT NULL PRIMARY KEY,
+                    title NVARCHAR(MAX) NOT NULL,
+                    category NVARCHAR(MAX) NULL,
+                    authorname NVARCHAR(MAX) NULL
+                )
+                """
+            )
+            return
+
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS books (
                 id TEXT PRIMARY KEY,
@@ -325,11 +418,22 @@ class DataBase:
                 authorname TEXT
             )
         """)
-        self.conn.commit()
 
     def create_settings_table(self):
-        # Create app_settings table
-        # Columns: setting (PRIMARY KEY), value
+        if self.backend == "sqlserver":
+            self.cursor.execute(
+                """
+                IF OBJECT_ID(N'dbo.app_settings', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.app_settings (
+                        setting NVARCHAR(100) NOT NULL PRIMARY KEY,
+                        value INT NOT NULL
+                    )
+                END
+                """
+            )
+            self.conn.commit()
+            return
 
         self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -340,6 +444,19 @@ class DataBase:
         self.conn.commit()
 
     def initialize_import_flag(self):
+        if self.backend == "sqlserver":
+            self.cursor.execute(
+                """
+                IF NOT EXISTS (
+                    SELECT 1 FROM dbo.app_settings WHERE setting = ?
+                )
+                    INSERT INTO dbo.app_settings (setting, value) VALUES (?, ?)
+                """,
+                ("books_imported", "books_imported", 0),
+            )
+            self.conn.commit()
+            return
+
         # Insert books_imported = 0 only if it doesn't exist
         self.cursor.execute("""
         INSERT OR IGNORE INTO app_settings (setting, value)
@@ -348,65 +465,77 @@ class DataBase:
         self.conn.commit()
 
     def load_json(self, filename):
-        # Open JSON file and return its contents
         with open(filename, "r", encoding="utf-8") as file:
             return json.load(file)
 
     def is_imported(self):
         # Read books_imported from app_settings
-        self.cursor.execute("""SELECT value FROM app_settings WHERE setting = 'books_imported'""")
+        self.cursor.execute(
+            f"SELECT value FROM {self.settings_table} WHERE setting = ?",
+            ("books_imported",),
+        )
         result = self.cursor.fetchone()
-        # Return True or False
-        if result and result[0] == 1:
-            return True
-        return False
+        return result is not None and result[0] == 1
 
-    def import_books(self, filename):
-        # 1. Check whether the books have already been imported
-        # 2. If imported, stop
+    def import_books(self, filename=None):
+        if filename is None:
+            filename = self.filename
+
         if self.is_imported():
             return
-            # 3. Load the JSON data
-        # 4. Loop through the list of book dictionaries
+
         books_data = self.load_json(filename)
         try:
             for book in books_data:
-                # 5. Insert books into the database
-                self.cursor.execute(
-                    """
-                    INSERT OR IGNORE INTO books (id, title, category, authorname)
-                    VALUES (?, ?, ?, ?)
-                """,
-                    (
-                        book.get("id"),
-                        book.get("title"),
-                        book.get("category"),
-                        book.get("authorname"),
-                    ),
+                values = (
+                    book.get("id"),
+                    book.get("title"),
+                    book.get("category"),
+                    book.get("authorname"),
                 )
-            # 6. Set books_imported = 1
+                if self.backend == "sqlserver":
+                    self.cursor.execute(
+                        f"""
+                        IF NOT EXISTS (
+                            SELECT 1 FROM {self.books_table} WHERE id = ?
+                        )
+                            INSERT INTO {self.books_table}
+                                (id, title, category, authorname)
+                            VALUES (?, ?, ?, ?)
+                        """,
+                        (values[0], *values),
+                    )
+                else:
+                    self.cursor.execute(
+                        """
+                        INSERT OR IGNORE INTO books (id, title, category, authorname)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        values,
+                    )
             self.cursor.execute(
-                """
-                UPDATE app_settings
+                f"""
+                UPDATE {self.settings_table}
                 SET value = 1
-                WHERE setting = 'books_imported'
-            """
+                WHERE setting = ?
+                """,
+                ("books_imported",),
             )
-            # 7. Commit everything together in a transaction
             self.conn.commit()
-        except Exception as e:
+        except Exception:
             self.conn.rollback()
-            raise e
+            raise
 
     def get_all_books(self, search=""):
         # Return every book (or only the ones containing `search`) as a list of dicts.
         # LIKE '%text%' means "contains text"; it ignores upper/lower case for English letters.
         like = f"%{search}%"
+        ordering = "id" if self.backend == "sqlserver" else "rowid"
         self.cursor.execute(
-            """
-            SELECT id, title, category, authorname FROM books
+            f"""
+            SELECT id, title, category, authorname FROM {self.books_table}
             WHERE id LIKE ? OR title LIKE ? OR category LIKE ? OR authorname LIKE ?
-            ORDER BY rowid
+            ORDER BY {ordering}
             """,
             (like, like, like, like),
         )
@@ -416,7 +545,10 @@ class DataBase:
         ]
 
     def book_exists(self, book_id):
-        self.cursor.execute("SELECT 1 FROM books WHERE id = ?", (book_id,))
+        self.cursor.execute(
+            f"SELECT 1 FROM {self.books_table} WHERE id = ?",
+            (book_id,),
+        )
         return self.cursor.fetchone() is not None
 
     def generate_id(self):
@@ -429,7 +561,8 @@ class DataBase:
     def add_book(self, book):
         try:
             self.cursor.execute(
-                "INSERT INTO books (id, title, category, authorname) VALUES (?, ?, ?, ?)",
+                f"INSERT INTO {self.books_table} (id, title, category, authorname) "
+                "VALUES (?, ?, ?, ?)",
                 (book["id"], book["title"], book["category"], book["authorname"]),
             )
             self.conn.commit()
@@ -441,7 +574,8 @@ class DataBase:
         # old_id is the id the book had before editing (the id itself can be changed too)
         try:
             self.cursor.execute(
-                "UPDATE books SET id = ?, title = ?, category = ?, authorname = ? WHERE id = ?",
+                f"UPDATE {self.books_table} "
+                "SET id = ?, title = ?, category = ?, authorname = ? WHERE id = ?",
                 (book["id"], book["title"], book["category"], book["authorname"], old_id),
             )
             self.conn.commit()
@@ -451,14 +585,16 @@ class DataBase:
 
     def delete_book(self, book_id):
         try:
-            self.cursor.execute("DELETE FROM books WHERE id = ?", (book_id,))
+            self.cursor.execute(
+                f"DELETE FROM {self.books_table} WHERE id = ?",
+                (book_id,),
+            )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
 
     def close(self):
-        # Close the database connection
         self.conn.close()
 
 
