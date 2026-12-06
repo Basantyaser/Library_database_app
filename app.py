@@ -1,7 +1,6 @@
 import math
 import os
 import random
-import sqlite3
 import string
 from tkinter import messagebox
 
@@ -13,7 +12,6 @@ import json
 #makes sure the paths are correct
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 JSON_FILE = os.path.join(BASE_DIR, "bookrecords.json")
-DB_FILE = os.path.join(BASE_DIR, "library.db")
 
 
 class App(ctk.CTk):
@@ -299,243 +297,114 @@ class BookForm(ctk.CTkToplevel):
 
 
 class DataBase:
-    def __init__(self, database=DB_FILE, filename=JSON_FILE, backend=None):
-        self.backend = (backend or os.getenv("LIBRARY_DB_BACKEND", "sqlite")).strip().lower()
-        if self.backend == "sqlite":
-            self.conn = sqlite3.connect(database)
-        elif self.backend == "sqlserver":
-            try:
-                import pyodbc
-            except ImportError as error:
-                raise RuntimeError(
-                    "SQL Server support requires pyodbc. Install dependencies with "
-                    "'pip install -r requirements.txt'."
-                ) from error
+    """SQL Server backend. Creates the database and the books table if they don't exist,
+    and fills the table from bookrecords.json the first time (when the table is empty)."""
 
-            driver = os.getenv("LIBRARY_SQLSERVER_DRIVER", "ODBC Driver 18 for SQL Server")
-            if driver not in pyodbc.drivers():
-                raise RuntimeError(
-                    f"ODBC driver {driver!r} is not installed. Install Microsoft ODBC "
-                    "Driver 18 for SQL Server or set LIBRARY_SQLSERVER_DRIVER to an "
-                    "installed compatible driver."
-                )
-            server = os.getenv("LIBRARY_SQLSERVER_SERVER", "localhost")
-            sql_database = os.getenv("LIBRARY_SQLSERVER_DATABASE", "Sql_server")
-            trust_certificate = os.getenv("LIBRARY_SQLSERVER_TRUST_CERTIFICATE", "no").lower()
-            connection_options = (
-                f"DRIVER={{{driver}}};"
-                f"SERVER={{{server}}};"
-                "Trusted_Connection=yes;"
-                "Encrypt=yes;"
-                f"TrustServerCertificate={'yes' if trust_certificate in ('1', 'true', 'yes') else 'no'};"
-            )
-            master_connection = pyodbc.connect(
-                f"{connection_options}DATABASE={{master}};",
-                autocommit=True,
-            )
-            try:
-                exists = master_connection.cursor().execute(
-                    "SELECT DB_ID(?)",
-                    (sql_database,),
-                ).fetchone()[0]
-                if exists is None:
-                    quoted_database = f"[{sql_database.replace(']', ']]')}]"
-                    master_connection.cursor().execute(
-                        f"CREATE DATABASE {quoted_database}"
-                    )
-            finally:
-                master_connection.close()
-            self.conn = pyodbc.connect(
-                f"{connection_options}DATABASE={{{sql_database}}};",
-                autocommit=False,
-            )
-        else:
-            raise ValueError(
-                f"Unsupported database backend {self.backend!r}; use 'sqlite' or 'sqlserver'."
-            )
-
-        self.cursor = self.conn.cursor()
+    def __init__(self, filename=JSON_FILE):
         self.filename = filename
-        self.books_table = "dbo.books" if self.backend == "sqlserver" else "books"
-        self.settings_table = "dbo.app_settings" if self.backend == "sqlserver" else "app_settings"
-
+        self.books_table = "dbo.books"
+        self.conn = self.connect()
+        self.cursor = self.conn.cursor()
         self.create_books_table()
 
-        self.create_settings_table()
+    def connect(self):
+        try:
+            import pyodbc
+        except ImportError as error:
+            raise RuntimeError("pyodbc is missing. Run:  pip install pyodbc") from error
 
-        self.initialize_import_flag()
+        # pick the newest "ODBC Driver NN for SQL Server" that is installed
+        driver = os.getenv("LIBRARY_SQLSERVER_DRIVER")
+        if not driver:
+            found = sorted(d for d in pyodbc.drivers() if d.startswith("ODBC Driver") and "SQL Server" in d)
+            if not found:
+                raise RuntimeError(
+                    "No 'ODBC Driver xx for SQL Server' found. Install Microsoft ODBC Driver 18 for SQL Server."
+                )
+            driver = found[-1]
+
+        database = os.getenv("LIBRARY_SQLSERVER_DATABASE", "LibraryDB")
+        # Express installs as a named instance (localhost\\SQLEXPRESS), Developer as plain localhost
+        env_server = os.getenv("LIBRARY_SQLSERVER_SERVER")
+        servers = [env_server] if env_server else ["localhost\\SQLEXPRESS", "localhost"]
+
+        def options(server, db):
+            return (
+                f"DRIVER={{{driver}}};SERVER={{{server}}};DATABASE={{{db}}};"
+                "Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes;"
+            )
+
+        last_error = None
+        for server in servers:
+            try:
+                # 1) connect to master just to create our database if it isn't there yet
+                master = pyodbc.connect(options(server, "master"), autocommit=True, timeout=5)
+                try:
+                    exists = master.cursor().execute("SELECT DB_ID(?)", (database,)).fetchone()[0]
+                    if exists is None:
+                        quoted = "[" + database.replace("]", "]]") + "]"
+                        master.cursor().execute(f"CREATE DATABASE {quoted}")
+                finally:
+                    master.close()
+                # 2) connect to our database
+                print(f"Connected to SQL Server '{server}', database '{database}'")
+                return pyodbc.connect(options(server, database), autocommit=False, timeout=5)
+            except pyodbc.Error as error:
+                last_error = error
+        raise RuntimeError(f"Could not connect to SQL Server (tried {servers}):\n{last_error}")
 
     def create_books_table(self):
-        if self.backend == "sqlserver":
-            self.cursor.execute(
-                """
-                SELECT COLUMN_NAME
-                FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'books'
-                """
+        # only creates the table when it is missing
+        self.cursor.execute(
+            """
+            IF OBJECT_ID(N'dbo.books', N'U') IS NULL
+            CREATE TABLE dbo.books (
+                id NVARCHAR(255) NOT NULL PRIMARY KEY,
+                title NVARCHAR(MAX) NOT NULL,
+                category NVARCHAR(MAX) NULL,
+                authorname NVARCHAR(MAX) NULL
             )
-            columns = {row[0].casefold() for row in self.cursor.fetchall()}
-            if not columns:
-                self._create_books_table()
-            elif not {"id", "title", "category", "authorname"}.issubset(columns):
-                raise RuntimeError(
-                    "The existing SQL Server dbo.books table has an incompatible schema. "
-                    "Use a new empty database or remove the old dbo.books table."
-                )
-            self.conn.commit()
-            return
-
-        self.cursor.execute("PRAGMA table_info(books)")
-        columns = {row[1].casefold() for row in self.cursor.fetchall()}
-        if columns and not {"id", "title", "category", "authorname"}.issubset(columns):
-            raise RuntimeError(
-                "The existing SQLite books table has an incompatible schema. "
-                "Delete library.db and restart the app to create a fresh database."
-            )
-
-        self._create_books_table()
-        self.conn.commit()
-
-    def _create_books_table(self):
-        if self.backend == "sqlserver":
-            self.cursor.execute(
-                """
-                CREATE TABLE dbo.books (
-                    id NVARCHAR(255) NOT NULL PRIMARY KEY,
-                    title NVARCHAR(MAX) NOT NULL,
-                    category NVARCHAR(MAX) NULL,
-                    authorname NVARCHAR(MAX) NULL
-                )
-                """
-            )
-            return
-
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS books (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                category TEXT,
-                authorname TEXT
-            )
-        """)
-
-    def create_settings_table(self):
-        if self.backend == "sqlserver":
-            self.cursor.execute(
-                """
-                IF OBJECT_ID(N'dbo.app_settings', N'U') IS NULL
-                BEGIN
-                    CREATE TABLE dbo.app_settings (
-                        setting NVARCHAR(100) NOT NULL PRIMARY KEY,
-                        value INT NOT NULL
-                    )
-                END
-                """
-            )
-            self.conn.commit()
-            return
-
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS app_settings (
-                setting TEXT PRIMARY KEY,
-                value INTEGER
-            )
-        """)
-        self.conn.commit()
-
-    def initialize_import_flag(self):
-        if self.backend == "sqlserver":
-            self.cursor.execute(
-                """
-                IF NOT EXISTS (
-                    SELECT 1 FROM dbo.app_settings WHERE setting = ?
-                )
-                    INSERT INTO dbo.app_settings (setting, value) VALUES (?, ?)
-                """,
-                ("books_imported", "books_imported", 0),
-            )
-            self.conn.commit()
-            return
-
-        # Insert books_imported = 0 only if it doesn't exist
-        self.cursor.execute("""
-        INSERT OR IGNORE INTO app_settings (setting, value)
-        VALUES ('books_imported', 0)
-         """)
+            """
+        )
         self.conn.commit()
 
     def load_json(self, filename):
         with open(filename, "r", encoding="utf-8") as file:
             return json.load(file)
 
-    def is_imported(self):
-        # Read books_imported from app_settings
-        self.cursor.execute(
-            f"SELECT value FROM {self.settings_table} WHERE setting = ?",
-            ("books_imported",),
-        )
-        result = self.cursor.fetchone()
-        return result is not None and result[0] == 1
+    def is_empty(self):
+        self.cursor.execute(f"SELECT COUNT(*) FROM {self.books_table}")
+        return self.cursor.fetchone()[0] == 0
 
     def import_books(self, filename=None):
-        if filename is None:
-            filename = self.filename
-
-        if self.is_imported():
+        # fill the table from the json, but only if it has no rows yet
+        if not self.is_empty():
             return
-
-        books_data = self.load_json(filename)
+        books_data = self.load_json(filename or self.filename)
         try:
             for book in books_data:
-                values = (
-                    book.get("id"),
-                    book.get("title"),
-                    book.get("category"),
-                    book.get("authorname"),
-                )
-                if self.backend == "sqlserver":
-                    self.cursor.execute(
-                        f"""
-                        IF NOT EXISTS (
-                            SELECT 1 FROM {self.books_table} WHERE id = ?
-                        )
-                            INSERT INTO {self.books_table}
-                                (id, title, category, authorname)
-                            VALUES (?, ?, ?, ?)
-                        """,
-                        (values[0], *values),
-                    )
-                else:
-                    self.cursor.execute(
-                        """
-                        INSERT OR IGNORE INTO books (id, title, category, authorname)
+                self.cursor.execute(
+                    f"""
+                    IF NOT EXISTS (SELECT 1 FROM {self.books_table} WHERE id = ?)
+                        INSERT INTO {self.books_table} (id, title, category, authorname)
                         VALUES (?, ?, ?, ?)
-                        """,
-                        values,
-                    )
-            self.cursor.execute(
-                f"""
-                UPDATE {self.settings_table}
-                SET value = 1
-                WHERE setting = ?
-                """,
-                ("books_imported",),
-            )
+                    """,
+                    (book.get("id"), book.get("id"), book.get("title"),
+                     book.get("category"), book.get("authorname")),
+                )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
 
     def get_all_books(self, search=""):
-        # Return every book (or only the ones containing `search`) as a list of dicts.
-        # LIKE '%text%' means "contains text"; it ignores upper/lower case for English letters.
+        # every book (or only the ones containing `search`) as a list of dicts
         like = f"%{search}%"
-        ordering = "id" if self.backend == "sqlserver" else "rowid"
         self.cursor.execute(
             f"""
             SELECT id, title, category, authorname FROM {self.books_table}
             WHERE id LIKE ? OR title LIKE ? OR category LIKE ? OR authorname LIKE ?
-            ORDER BY {ordering}
+            ORDER BY id
             """,
             (like, like, like, like),
         )
@@ -545,10 +414,7 @@ class DataBase:
         ]
 
     def book_exists(self, book_id):
-        self.cursor.execute(
-            f"SELECT 1 FROM {self.books_table} WHERE id = ?",
-            (book_id,),
-        )
+        self.cursor.execute(f"SELECT 1 FROM {self.books_table} WHERE id = ?", (book_id,))
         return self.cursor.fetchone() is not None
 
     def generate_id(self):
@@ -561,8 +427,7 @@ class DataBase:
     def add_book(self, book):
         try:
             self.cursor.execute(
-                f"INSERT INTO {self.books_table} (id, title, category, authorname) "
-                "VALUES (?, ?, ?, ?)",
+                f"INSERT INTO {self.books_table} (id, title, category, authorname) VALUES (?, ?, ?, ?)",
                 (book["id"], book["title"], book["category"], book["authorname"]),
             )
             self.conn.commit()
@@ -574,8 +439,7 @@ class DataBase:
         # old_id is the id the book had before editing (the id itself can be changed too)
         try:
             self.cursor.execute(
-                f"UPDATE {self.books_table} "
-                "SET id = ?, title = ?, category = ?, authorname = ? WHERE id = ?",
+                f"UPDATE {self.books_table} SET id = ?, title = ?, category = ?, authorname = ? WHERE id = ?",
                 (book["id"], book["title"], book["category"], book["authorname"], old_id),
             )
             self.conn.commit()
@@ -585,10 +449,7 @@ class DataBase:
 
     def delete_book(self, book_id):
         try:
-            self.cursor.execute(
-                f"DELETE FROM {self.books_table} WHERE id = ?",
-                (book_id,),
-            )
+            self.cursor.execute(f"DELETE FROM {self.books_table} WHERE id = ?", (book_id,))
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -599,7 +460,11 @@ class DataBase:
 
 
 if __name__ == "__main__":
-    db = DataBase(DB_FILE)
+    try:
+        db = DataBase(filename=JSON_FILE)
+    except Exception as error:
+        messagebox.showerror("Database error", str(error))
+        raise SystemExit(1)
     try:
         db.import_books(JSON_FILE)
         app = App(db)
